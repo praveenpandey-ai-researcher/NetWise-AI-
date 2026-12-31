@@ -1,5 +1,9 @@
+import { useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
-import Logo from '../components/Logo'
+import Logo from '../components/Logo.jsx'
+import ThemeToggle from '../components/ThemeToggle.jsx'
+import { wakeServer } from '../config.js'
+import { preloadVoiceModel } from '../voice/microphone.js'
 
 const features = [
   {
@@ -8,8 +12,8 @@ const features = [
         <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
       </svg>
     ),
-    title: "Hybrid RAG Architecture",
-    desc: "Combines FAISS (dense vector) and BM25 (sparse keyword) with Reciprocal Rank Fusion."
+    title: "Grounded in Real Manuals",
+    desc: "Looks up NETGEAR, TP-Link and Cisco manuals, and shows you the pages it used."
   },
   {
     icon: (
@@ -17,8 +21,8 @@ const features = [
         <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
       </svg>
     ),
-    title: "Ultra-Low Latency",
-    desc: "Achieves ~1.5s end-to-end response times using WebSocket streaming."
+    title: "Fast Replies",
+    desc: "Starts speaking while the rest of the answer is still being written."
   },
   {
     icon: (
@@ -28,8 +32,8 @@ const features = [
         <line x1="12" y1="17" x2="12" y2="21"/>
       </svg>
     ),
-    title: "High-Performance AI",
-    desc: "Powered by advanced neural networks for sub-second text generation and natural voice synthesis."
+    title: "Works in Your Browser",
+    desc: "Chrome, Edge, Brave, Safari or Firefox, on a computer or a phone. Nothing to install."
   },
   {
     icon: (
@@ -39,19 +43,21 @@ const features = [
         <path d="M12 8h.01"/>
       </svg>
     ),
-    title: "Smart Intent Routing",
-    desc: "Automatically bypasses RAG for conversational queries to eliminate overhead."
+    title: "A Real Conversation",
+    desc: "Interrupt it, pause to think, or ask a follow-up. It remembers what you were talking about."
   }
 ]
 
 export default function LandingPage() {
   const navigate = useNavigate()
+  useEffect(wakeServer, [])
 
   return (
     <div className="landing">
       <nav className="landing-nav">
         <Logo />
         <div className="nav-actions">
+          <ThemeToggle />
           <a
             href="https://github.com/praveenpandey-ai-researcher/NetWise-AI-"
             target="_blank"
@@ -81,12 +87,12 @@ export default function LandingPage() {
         </h1>
 
         <p className="hero-subtitle">
-          An ultra-low latency Voice AI powered by Hybrid RAG.<br />
-          Get instant answers from complex networking manuals.
+          Just start talking. Get answers from complex
+          networking manuals, out loud, in seconds.
         </p>
 
         <div className="hero-actions">
-          <button className="btn-voice-chat" onClick={() => navigate('/chat?mode=voice')}>
+          <button className="btn-voice-chat" onPointerEnter={preloadVoiceModel} onClick={() => navigate('/chat?mode=voice')}>
             <svg width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
               <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
               <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
@@ -117,9 +123,6 @@ export default function LandingPage() {
           ))}
         </div>
       </section>
-
-
-
     </div>
   )
 }

@@ -105,7 +105,7 @@ def browser(cloud):
 
 def spoken_history(cloud, prompt=-1):
     """What the assistant remembered when answering"""
-    return [(m["role"], m["content"]) for m in cloud.prompts[prompt][1:]]
+    return [(m["role"], m["content"]) for m in cloud.prompts[prompt] if m["role"] != "system"]
 
 
 def test_streams_text_and_audio_for_each_sentence(browser):

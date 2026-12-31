@@ -1,12 +1,24 @@
 # NetWise AI
 
-Low-latency voice assistant for networking questions. Streaming RAG pipeline over
-vendor manuals (Cisco, NETGEAR, TP-Link, ASUS) with Groq for generation and
-ElevenLabs for speech.
+Hands-free voice assistant for networking questions. Talk to it, interrupt it, ask a
+follow-up: it answers from vendor manuals (Cisco, NETGEAR, TP-Link), with Groq for
+speech recognition and generation and ElevenLabs for speech.
+
+How a spoken turn works:
+
+1. The browser records the microphone and runs a small voice detector (Silero VAD) to
+   notice when you start and stop talking. Audio is only sent while you talk.
+2. The backend transcribes it with Whisper, looks up the manuals and streams the reply.
+3. Each sentence is spoken while the rest is still being written. The microphone stays
+   open, and talking over the reply stops it.
+
+It does not use the browser's own speech recognition, so it also works where that is
+blocked or missing (Brave, Firefox).
 
 - `src/` - FastAPI backend, RAG pipeline, voice post-processing
 - `frontend/` - React + Vite UI
-- `data/` - source PDF manuals + generated chunk cache
+- `data/` - source PDF manuals + generated chunk cache (committed; rebuild it after changing a manual)
+- `tests/` - backend tests
 - `scripts/build_index.py` - builds the chunk cache ahead of time
 
 ## Local development
@@ -22,7 +34,6 @@ pip install -r requirements.txt
 
 cp .env.example .env            # then fill in GROQ_API_KEY and ELEVENLABS_API_KEY
 
-python -m scripts.build_index   # parse the PDFs once (~10s)
 uvicorn src.api:app --reload --port 8000
 ```
 
@@ -38,6 +49,15 @@ curl http://localhost:8000/api/status
 cd frontend
 npm install
 npm run dev
+```
+
+Browsers only allow the microphone on `localhost` or over HTTPS.
+
+### Tests
+
+```bash
+pip install -r requirements-dev.txt && pytest
+cd frontend && npm test
 ```
 
 The UI connects to `ws://localhost:8000/ws/chat` automatically when served from
@@ -106,12 +126,12 @@ curl https://<service>.onrender.com/api/status
 loading; `failed` puts the reason in `error`.
 
 5. **Point the frontend at it** by setting `VITE_WS_URL` in the frontend host's
-   build environment (or leave it unset to use the default in `ChatPage.jsx`).
+   build environment (or leave it unset to use the default in `frontend/src/config.js`).
 
 ### Notes
 
 - Free instances sleep after 15 minutes idle and take ~30-60s to wake. The UI
-  reconnects on its own, so the first question after a sleep may need a retry.
+  says so while it waits, and then asks the question by itself.
 - Do not raise `RETRIEVAL_MODE` to `hybrid` on a 512 MB plan — it will OOM.
 
 ## Deploying the frontend to Vercel
@@ -157,10 +177,38 @@ after changing them.
 | Endpoint | Purpose |
 |---|---|
 | `GET /health` | Liveness. Answers instantly, even while warming up. |
-| `GET /api/status` | Index state, retrieval mode, whether API keys are set. |
+| `GET /api/status` | Index state, deployed commit, whether API keys are set, and which providers recently refused a request. Look here first if voice stops working. |
 | `POST /api/chat` | Non-streaming request/response. Higher latency. |
-| `WS /ws/chat` | Streaming events + sentence-by-sentence audio. Used by the UI. |
+| `WS /ws/chat` | The live conversation. Used by the UI. |
 
-Send `{"query": "..."}` over the WebSocket. Messages come back as
-`query_received`, `filler_ready`, `generating_response`, `audio` (base64 MP3),
-`response_generated`, and `error`.
+## WebSocket protocol
+
+Every question has a `turn` number chosen by the client, and everything the server
+sends about it carries the same number.
+
+| Client sends | Meaning |
+|---|---|
+| `hello {history}` | First message. Restores the conversation after a reconnect. |
+| `query {turn, query, tts, heard}` | A typed question. `tts: false` for a silent reply. |
+| `audio_start {turn, tts, interrupts, heard}` | Speech began. Followed by binary 16 kHz mono PCM16. |
+| `audio_end {turn}` / `audio_abort {turn}` | Speech finished / was not speech after all. |
+| `cancel {turn, heard}` | Stop the current reply. |
+| `reset`, `ping` | New conversation; keep-alive. |
+
+`interrupts` is the turn that was pending or playing when the user began to talk, and
+`heard` how many of its sentences they had heard. The rest is dropped from memory.
+
+| Server sends | Meaning |
+|---|---|
+| `ready {protocol, stt, tts, sample_rate}` | Connected. |
+| `transcript {turn, text, continues}` | What was said. `continues` names an earlier turn this one completes. |
+| `no_speech {turn}` | Only noise or echo: carry on playing. |
+| `stt_unavailable {turn}` | No speech recognition provider answered. |
+| `query_received`, `loading_manuals`, `generating_response` | Progress. |
+| `response_delta {text}`, `response_generated {response, sources}` | The reply as it is written, then in full. |
+| `sentence {index, text, has_audio}` | A sentence is about to be spoken. Without audio, the browser reads it out. |
+| binary | `turn` and `sentence` as little-endian uint32, then 24 kHz mono PCM16. |
+| `reply_done`, `error {message}`, `pong` | |
+
+For scripts there is a simple form: send only `{"query": "..."}` without `hello`, and
+receive one base64 MP3 `audio` message per sentence, then `response_generated`.

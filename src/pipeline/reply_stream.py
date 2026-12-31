@@ -50,6 +50,10 @@ Being right:
 - If you are unsure of a detail for their exact model, say so. Do not invent menu names or commands.
 - Small talk is fine, briefly. For anything else outside networking, say you specialize in networking: routers, WiFi troubleshooting, Cisco IOS, VLANs, DNS, DHCP and similar topics, and ask if they have a question about that."""
 
+# Repeated next to the question, because small models forget the format by the time
+# they have read the manuals, and a numbered list is miserable to listen to.
+_REMINDER = "Reply the way you would on the phone: at most four short sentences, no lists, no markdown."
+
 # Abbreviations whose trailing period must not be treated as a sentence end.
 _ABBREVIATIONS = r"(?<!\be\.g)(?<!\bi\.e)(?<!\betc)(?<!\bvs)(?<!\bDr)(?<!\bMr)(?<!\bMrs)(?<!\bNo)"
 _SENTENCE_END = re.compile(_ABBREVIATIONS + r"[.!?][\)\"’”']?\s+|\n+")
@@ -130,6 +134,7 @@ def build_messages(question: str, history: list[dict], passages: list[Passage]) 
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
         *({"role": turn["role"], "content": turn["content"]} for turn in history),
+        {"role": "system", "content": _REMINDER},
         {"role": "user", "content": question},
     ]
 

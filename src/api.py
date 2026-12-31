@@ -11,9 +11,11 @@ from pydantic import BaseModel
 
 from src.config import config, validate_config
 from src.cooldowns import cooldowns
+from src.llm.groq_client import get_llm
 from src.pipeline.orchestrator import get_orchestrator
 from src.pipeline.voice_connection import VoiceConnection, describe_failure
-from src.voice.transcriber import Transcriber
+from src.voice.transcriber import Transcriber, get_groq_client
+from src.voice.tts_integration import get_async_client
 
 logger = logging.getLogger("netwise.api")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -51,6 +53,23 @@ warmup = WarmupState()
 transcriber = Transcriber()
 
 
+def _create_clients() -> None:
+    """
+    Set up the provider clients before anybody needs them.
+
+    Loading certificates and building the clients takes over a second on a small
+    instance, which the first visitor would otherwise hear as silence.
+    """
+    try:
+        if config.groq.api_key:
+            get_groq_client()
+            get_llm(streaming=True, max_retries=0)
+        if config.elevenlabs.api_key:
+            get_async_client()
+    except Exception as e:
+        logger.warning("Could not prepare the provider clients: %s", e)
+
+
 async def _build_index() -> None:
     """Load and index the knowledge base off the startup path"""
     orchestrator = get_orchestrator()
@@ -58,6 +77,7 @@ async def _build_index() -> None:
         # Indexing is CPU-bound and blocks the event loop; run it in a worker
         # thread so health checks and WebSocket handshakes stay responsive.
         await asyncio.to_thread(orchestrator.initialize_sync)
+        await asyncio.to_thread(_create_clients)
         warmup.ready = orchestrator.is_initialized
         if not warmup.ready:
             warmup.error = "No documents were indexed"

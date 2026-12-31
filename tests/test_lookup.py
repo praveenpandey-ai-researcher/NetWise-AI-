@@ -77,7 +77,7 @@ def test_addresses_and_abbreviations_do_not_end_a_sentence():
 
 def test_the_prompt_keeps_the_conversation_and_the_excerpts():
     messages = build_messages("How long?", HISTORY, [Passage("Seven seconds.", "R7000 manual", 9)])
-    assert [m["role"] for m in messages] == ["system", "user", "assistant", "user"]
+    assert [m["role"] for m in messages] == ["system", "user", "assistant", "system", "user"]
     assert "Seven seconds." in messages[-1]["content"] and "How long?" in messages[-1]["content"]
 
 

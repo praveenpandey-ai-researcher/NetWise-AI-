@@ -101,18 +101,23 @@ def pcm_to_wav(pcm: bytes) -> bytes:
 _groq_client = None
 
 
+def get_groq_client():
+    """
+    One client for the life of the process: a new one per call would pay for a fresh
+    TLS handshake on every sentence.
+    """
+    global _groq_client
+    if _groq_client is None:
+        from groq import AsyncGroq
+        # No built-in retries: moving on to the next engine is quicker than waiting.
+        _groq_client = AsyncGroq(api_key=config.groq.api_key, max_retries=0, timeout=15)
+    return _groq_client
+
+
 def _groq_engine(model: str) -> Callable[[bytes], Awaitable[str]]:
     async def recognise(pcm: bytes) -> str:
-        global _groq_client
-        if _groq_client is None:
-            from groq import AsyncGroq
-            # Kept for the life of the process: a new client per call would pay for
-            # a fresh TLS handshake on every sentence. No built-in retries, because
-            # moving on to the next engine is quicker than waiting for this one.
-            _groq_client = AsyncGroq(api_key=config.groq.api_key, max_retries=0, timeout=15)
-
         options = {} if config.voice.language == "auto" else {"language": config.voice.language}
-        result = await _groq_client.audio.transcriptions.create(
+        result = await get_groq_client().audio.transcriptions.create(
             file=("speech.wav", pcm_to_wav(pcm), "audio/wav"),
             model=model,
             prompt=_VOCABULARY,
