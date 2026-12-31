@@ -76,6 +76,12 @@ class ConversationManager:
                 return turn.content
         return None
     
+    def drop_last(self, session_id: str, role: str) -> None:
+        """Forget the most recent turn, if it was spoken by `role`"""
+        history = self.get_context(session_id).history
+        if history and history[-1].role == role:
+            history.pop()
+    
     def clear_history(self, session_id: str) -> None:
         """Clear conversation history"""
         if session_id in self.conversations:

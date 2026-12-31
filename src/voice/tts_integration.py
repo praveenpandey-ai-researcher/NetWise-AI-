@@ -4,6 +4,7 @@ Provides text-to-speech conversion with streaming support
 """
 
 import asyncio
+import logging
 import tempfile
 import time
 import os
@@ -12,13 +13,80 @@ from pathlib import Path
 from typing import AsyncGenerator, Tuple
 
 from elevenlabs import ElevenLabs
+from elevenlabs.client import AsyncElevenLabs
 
 from src.config import config
+from src.cooldowns import cooldowns
+
+logger = logging.getLogger("netwise.tts")
+
+# Raw samples, so the browser can start playing the first 100 ms while the rest of
+# the sentence is still being synthesised. An MP3 has to arrive whole first.
+PCM_SAMPLE_RATE = 24_000
+PCM_FORMAT = f"pcm_{PCM_SAMPLE_RATE}"
+_PCM_CHUNK_BYTES = PCM_SAMPLE_RATE * 2 // 10  # 100 ms
+
+MP3_FORMAT = "mp3_44100_64"
+_MP3_CHUNK_BYTES = 16_384
+
+_PROVIDER = "elevenlabs/tts"
+
+
+class SpeechUnavailable(Exception):
+    """ElevenLabs cannot speak right now (out of credit, rate limited, no key)"""
+
+
+_async_client: AsyncElevenLabs | None = None
+
+
+def get_async_client() -> AsyncElevenLabs:
+    """The shared client. Reusing it keeps the connection open between sentences."""
+    global _async_client
+    if _async_client is None:
+        _async_client = AsyncElevenLabs(api_key=config.elevenlabs.api_key, timeout=30)
+    return _async_client
 
 
 def get_elevenlabs_client() -> ElevenLabs:
     """Get a configured ElevenLabs client"""
     return ElevenLabs(api_key=config.elevenlabs.api_key)
+
+
+async def stream_text_to_speech(
+    text: str,
+    voice_id: str = None,
+    model_id: str = None,
+    output_format: str = PCM_FORMAT,
+) -> AsyncGenerator[bytes, None]:
+    """
+    Stream text to speech for lower latency
+
+    Yields:
+        Audio chunks as they become available
+
+    Raises:
+        SpeechUnavailable: nothing can be spoken; callers should fall back
+    """
+    if not config.elevenlabs.api_key:
+        raise SpeechUnavailable("ELEVENLABS_API_KEY is not set")
+    if cooldowns.is_resting(_PROVIDER):
+        # Fail at once rather than after another doomed round trip, so the browser's
+        # own voice can take over without an awkward pause before every sentence.
+        raise SpeechUnavailable("ElevenLabs refused a recent request")
+
+    chunk_size = _PCM_CHUNK_BYTES if output_format.startswith("pcm") else _MP3_CHUNK_BYTES
+    try:
+        async for chunk in get_async_client().text_to_speech.stream(
+            voice_id=voice_id or config.elevenlabs.voice_id,
+            text=text,
+            model_id=model_id or config.elevenlabs.model,
+            output_format=output_format,
+            request_options={"chunk_size": chunk_size},
+        ):
+            yield chunk
+    except Exception as e:
+        cooldowns.note_failure(_PROVIDER, e)
+        raise SpeechUnavailable(str(e)) from e
 
 
 async def text_to_speech(
@@ -27,68 +95,14 @@ async def text_to_speech(
     model_id: str = None
 ) -> Tuple[bytes, float]:
     """
-    Convert text to speech and return audio bytes
-    
+    Convert text to speech and return a complete MP3
+
     Returns:
         Tuple of (audio_bytes, latency_ms)
     """
     start_time = time.time()
-    
-    client = get_elevenlabs_client()
-    voice_id = voice_id or config.elevenlabs.voice_id
-    model_id = model_id or config.elevenlabs.model
-    
-    # Run in executor to avoid blocking
-    loop = asyncio.get_event_loop()
-    
-    audio_generator = await loop.run_in_executor(
-        None,
-        lambda: client.text_to_speech.convert(
-            voice_id=voice_id,
-            text=text,
-            model_id=model_id,
-        )
-    )
-    
-    # Collect audio chunks
-    chunks = []
-    for chunk in audio_generator:
-        chunks.append(chunk)
-    
-    audio_bytes = b''.join(chunks)
-    latency_ms = (time.time() - start_time) * 1000
-    
-    return audio_bytes, latency_ms
-
-
-async def stream_text_to_speech(
-    text: str,
-    voice_id: str = None,
-    model_id: str = None
-) -> AsyncGenerator[bytes, None]:
-    """
-    Stream text to speech for lower latency
-    
-    Yields:
-        Audio chunks as they become available
-    """
-    client = get_elevenlabs_client()
-    voice_id = voice_id or config.elevenlabs.voice_id
-    model_id = model_id or config.elevenlabs.model
-    
-    loop = asyncio.get_event_loop()
-    
-    audio_generator = await loop.run_in_executor(
-        None,
-        lambda: client.text_to_speech.convert(
-            voice_id=voice_id,
-            text=text,
-            model_id=model_id,
-        )
-    )
-    
-    for chunk in audio_generator:
-        yield chunk
+    chunks = [c async for c in stream_text_to_speech(text, voice_id, model_id, MP3_FORMAT)]
+    return b"".join(chunks), (time.time() - start_time) * 1000
 
 
 async def save_audio_to_file(audio_bytes: bytes, filepath: str | Path) -> None:

@@ -175,6 +175,23 @@ def chunk_documents(documents: List[Document]) -> List[Document]:
     return chunks
 
 
+def _source_sizes() -> dict:
+    """
+    Size of every file the chunks come from, to notice when one is changed.
+
+    Sizes rather than hashes: this runs on every cold start of a very slow machine.
+    """
+    sizes = {
+        p.relative_to(config.data_dir).as_posix(): p.stat().st_size
+        for p in sorted(config.data_dir.glob("**/*.pdf"))
+    }
+    manual = config.data_dir / "sample_manual.json"
+    if manual.exists():
+        # Git may check text files out with either kind of line ending.
+        sizes[manual.name] = len(manual.read_bytes().replace(b"\r\n", b"\n"))
+    return sizes
+
+
 def save_chunk_cache(chunks: List[Document], path: Path = None) -> Path:
     """
     Persist parsed chunks to a compact JSON file.
@@ -190,6 +207,7 @@ def save_chunk_cache(chunks: List[Document], path: Path = None) -> Path:
         "version": 1,
         "chunk_size": config.rag.chunk_size,
         "chunk_overlap": config.rag.chunk_overlap,
+        "sources": _source_sizes(),
         "chunks": [
             {"page_content": c.page_content, "metadata": c.metadata}
             for c in chunks
@@ -208,8 +226,8 @@ def load_chunk_cache(path: Path = None) -> List[Document]:
     """
     Load pre-parsed chunks written by save_chunk_cache.
 
-    Returns an empty list if the cache is missing or was built with a different
-    chunking configuration, so the caller can fall back to a full parse.
+    Returns an empty list if the cache is missing, or was built from other files or
+    with a different chunking configuration, so the caller can do a full parse.
     """
     path = path or config.chunk_cache_path
 
@@ -226,6 +244,10 @@ def load_chunk_cache(path: Path = None) -> List[Document]:
     if (payload.get("chunk_size") != config.rag.chunk_size
             or payload.get("chunk_overlap") != config.rag.chunk_overlap):
         print("ℹ️ Chunk cache was built with different chunk settings, re-parsing")
+        return []
+
+    if payload.get("sources") != _source_sizes():
+        print("ℹ️ The manuals have changed since the chunk cache was built, re-parsing")
         return []
 
     documents = [

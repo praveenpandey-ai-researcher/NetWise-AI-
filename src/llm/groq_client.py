@@ -3,6 +3,8 @@ Voice AI Assistant - Groq LLM Client
 Provides streaming and non-streaming completions using LangChain
 """
 
+import logging
+from functools import lru_cache
 from typing import AsyncGenerator, List, Optional
 
 from langchain_groq import ChatGroq
@@ -11,22 +13,55 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 
 from src.config import config
+from src.cooldowns import cooldowns
+
+logger = logging.getLogger("netwise.llm")
+
+
+class EmptyCompletion(Exception):
+    """The model finished without saying anything"""
+
+
+@lru_cache(maxsize=16)
+def _build_llm(model: str, temperature: float, max_tokens: int, streaming: bool, max_retries: int) -> ChatGroq:
+    """
+    Cached so the HTTPS connection to Groq is reused. Building a client per request
+    paid for a fresh TLS handshake before every single answer.
+    """
+    options = {}
+    if "gpt-oss" in model:
+        # Only these models accept the setting; others reject the whole request.
+        options["reasoning_effort"] = config.groq.reasoning_effort
+        options["model_kwargs"] = {"include_reasoning": False}
+
+    return ChatGroq(
+        api_key=config.groq.api_key,
+        model=model,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        streaming=streaming,
+        max_retries=max_retries,
+        timeout=30,
+        **options,
+    )
 
 
 def get_llm(
     temperature: float = None,
     max_tokens: int = None,
-    streaming: bool = False
+    streaming: bool = False,
+    model: str = None,
+    max_retries: int = 2,
 ) -> ChatGroq:
     """Get a configured Groq LLM instance"""
     # `x if x is not None else default` rather than `x or default`: temperature=0
     # is a legitimate value that `or` would silently replace with the default.
-    return ChatGroq(
-        api_key=config.groq.api_key,
-        model=config.groq.model,
-        temperature=temperature if temperature is not None else config.groq.temperature,
-        max_tokens=max_tokens if max_tokens is not None else config.groq.max_tokens,
-        streaming=streaming,
+    return _build_llm(
+        model or config.groq.model,
+        temperature if temperature is not None else config.groq.temperature,
+        max_tokens if max_tokens is not None else config.groq.max_tokens,
+        streaming,
+        max_retries,
     )
 
 
@@ -128,15 +163,34 @@ async def stream_completion(
 ) -> AsyncGenerator[str, None]:
     """
     Stream a response from Groq
-    
+
+    Moves on to the fallback models if the main one is rate limited or down, as
+    long as nothing has been said yet.
+
     Yields:
         Text chunks as they are generated
     """
-    llm = get_llm(temperature=temperature, max_tokens=max_tokens, streaming=True)
-
     lc_messages = to_lc_messages(messages)
+    models = cooldowns.usable([config.groq.model, *config.groq.fallback_models])
 
-    async for chunk in llm.astream(lc_messages):
-        text = message_text(chunk)
-        if text:
-            yield text
+    for attempt, model in enumerate(models, 1):
+        # Retrying a model that just said no makes the caller wait in silence, so
+        # that is only worth it once there is nobody left to ask.
+        is_last = attempt == len(models)
+        llm = get_llm(temperature, max_tokens, streaming=True, model=model, max_retries=1 if is_last else 0)
+
+        has_spoken = False
+        try:
+            async for chunk in llm.astream(lc_messages):
+                text = message_text(chunk)
+                if text:
+                    has_spoken = True
+                    yield text
+            if not has_spoken:
+                raise EmptyCompletion(f"{model} returned no text")
+            return
+        except Exception as e:
+            cooldowns.note_failure(model, e)
+            if has_spoken or is_last:
+                raise
+            logger.warning("%s failed (%s), trying %s", model, e, models[attempt])

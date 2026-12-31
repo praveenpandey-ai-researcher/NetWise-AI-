@@ -1,18 +1,19 @@
 import asyncio
 import base64
-import json
 import logging
+import os
 import traceback
-import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from src.config import config, validate_config
-from src.pipeline.conversation_state import get_conversation_manager
-from src.pipeline.orchestrator import get_orchestrator, process_query_stream
+from src.cooldowns import cooldowns
+from src.pipeline.orchestrator import get_orchestrator
+from src.pipeline.voice_connection import VoiceConnection, describe_failure
+from src.voice.transcriber import Transcriber
 
 logger = logging.getLogger("netwise.api")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -34,8 +35,20 @@ class WarmupState:
             return "failed"
         return "warming_up"
 
+    async def wait(self, timeout: float) -> bool:
+        """
+        Give the index up to `timeout` seconds to load.
+
+        Returns whether it has settled. A failed build counts: the assistant can
+        still answer from general knowledge, so there is no point holding it up.
+        """
+        if self.task and not self.task.done():
+            await asyncio.wait({self.task}, timeout=timeout)
+        return self.task is None or self.task.done()
+
 
 warmup = WarmupState()
+transcriber = Transcriber()
 
 
 async def _build_index() -> None:
@@ -129,6 +142,10 @@ async def status():
         "model": config.groq.model,
         "groq_key_set": bool(config.groq.api_key),
         "elevenlabs_key_set": bool(config.elevenlabs.api_key),
+        # Providers that recently refused a request (rate limit, no credit, bad key).
+        # If voice stops working, look here first.
+        "resting_providers": cooldowns.resting(),
+        "commit": os.getenv("RENDER_GIT_COMMIT", "")[:7] or None,
     }
 
 
@@ -158,69 +175,17 @@ async def chat_endpoint(request: ChatRequest):
         )
     except Exception as e:
         logger.error("Chat request failed: %s\n%s", e, traceback.format_exc())
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=describe_failure(e))
 
 
 @app.websocket("/ws/chat")
 async def websocket_chat(websocket: WebSocket):
-    """WebSocket endpoint for ultra-low latency streaming"""
+    """Live conversation: speech or text in, streamed text and speech out"""
     await websocket.accept()
-
-    # One conversation per connection. Previously every client shared the
-    # orchestrator's single session id, so one user's history leaked into
-    # another user's query rewriting.
-    session_id = str(uuid.uuid4())
-    logger.info("Client connected (session=%s)", session_id)
-
     try:
-        while True:
-            # Receive text from client
-            data = await websocket.receive_text()
-
-            try:
-                message = json.loads(data)
-            except json.JSONDecodeError:
-                await websocket.send_text(json.dumps({"type": "error", "message": "Invalid JSON"}))
-                continue
-
-            query = message.get("query")
-            if not query or not str(query).strip():
-                continue
-
-            if not warmup.ready:
-                detail = warmup.error or "still loading the knowledge base"
-                await websocket.send_text(json.dumps({
-                    "type": "error",
-                    "message": f"Knowledge base is not ready yet ({detail}). Please retry in a moment.",
-                }))
-                continue
-
-            logger.info("[WS] Query received (session=%s): %s", session_id, query)
-            try:
-                # Run the streaming orchestrator process
-                await process_query_stream(websocket, query, session_id=session_id)
-                logger.info("[WS] Query completed: %s", query)
-            except WebSocketDisconnect:
-                raise
-            except Exception as e:
-                logger.error("[WS ERROR] Query failed:\n%s", traceback.format_exc())
-                # Send error to frontend instead of silently closing
-                try:
-                    await websocket.send_text(json.dumps({
-                        "type": "error",
-                        "message": str(e)
-                    }))
-                except Exception:
-                    pass
-
-    except WebSocketDisconnect:
-        logger.info("Client disconnected (session=%s)", session_id)
-    except Exception as e:
-        logger.error("WebSocket connection error: %s\n%s", e, traceback.format_exc())
-    finally:
-        # Drop this connection's history so long-lived processes don't grow
-        # a conversation entry per client forever.
-        get_conversation_manager().delete_conversation(session_id)
+        await VoiceConnection(websocket, transcriber, warmup.wait).run()
+    except Exception:
+        logger.error("WebSocket connection error:\n%s", traceback.format_exc())
 
 
 if __name__ == "__main__":

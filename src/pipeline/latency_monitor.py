@@ -9,6 +9,8 @@ from typing import Dict, List, Optional
 
 from src.config import config
 
+MAX_RUNS_KEPT = 200
+
 
 @dataclass
 class PipelineMetrics:
@@ -57,6 +59,10 @@ class LatencyMonitor:
         if run_id not in self.metrics:
             self.metrics[run_id] = []
         self.metrics[run_id].append(self.current_run)
+        
+        # Every question is a new run, so without a limit a busy server only grows.
+        while len(self.metrics) > MAX_RUNS_KEPT:
+            self.metrics.pop(next(iter(self.metrics)))
         
         # Log metrics
         self._log_metrics(self.current_run)

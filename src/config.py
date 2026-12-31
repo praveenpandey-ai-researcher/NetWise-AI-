@@ -12,22 +12,39 @@ from pydantic import BaseModel
 load_dotenv()
 
 
+def _csv(raw: str) -> list[str]:
+    """Parse a comma-separated list, ignoring blanks"""
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
 class GroqConfig(BaseModel):
-    """Groq LLM configuration"""
+    """Groq LLM and speech-to-text configuration"""
     api_key: str = os.getenv("GROQ_API_KEY", "")
     # openai/gpt-oss-20b: smallest/fastest model available on this account
     # openai/gpt-oss-120b: slower but higher quality — set GROQ_MODEL in .env to switch
     model: str = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
-    max_tokens: int = 300  # Voice responses should be short — saves ~1s on generation
+    # Tried in order when `model` is rate limited or down. Groq meters every model
+    # separately, so a second one keeps a conversation going past the first's limit.
+    fallback_models: list[str] = _csv(os.getenv("GROQ_FALLBACK_MODELS", "openai/gpt-oss-120b"))
+    # gpt-oss models think before they speak. "low" keeps that short: every hidden
+    # reasoning token delays the first spoken word and counts against max_tokens.
+    reasoning_effort: str = os.getenv("GROQ_REASONING_EFFORT", "low")
+    # An upper bound, not a target - the prompt is what keeps spoken answers short.
+    # It covers hidden reasoning too, and at 300 that could cut an answer off.
+    max_tokens: int = 700
     temperature: float = 0.7
+    # Speech recognition, on the same API key. Tried in order, like the LLMs.
+    stt_models: list[str] = _csv(os.getenv("GROQ_STT_MODELS", "whisper-large-v3-turbo,whisper-large-v3"))
 
 
 class ElevenLabsConfig(BaseModel):
-    """ElevenLabs TTS configuration"""
+    """ElevenLabs speech configuration"""
     api_key: str = os.getenv("ELEVENLABS_API_KEY", "")
     voice_id: str = os.getenv("ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb")
     # eleven_flash_v2_5: ~75ms TTFB vs 1.7s for eleven_multilingual_v2
     model: str = os.getenv("ELEVENLABS_MODEL", "eleven_flash_v2_5")
+    # Backup speech recognition for when Groq's is rate limited.
+    stt_model: str = os.getenv("ELEVENLABS_STT_MODEL", "scribe_v2")
 
 
 class RAGConfig(BaseModel):
@@ -51,6 +68,9 @@ class RAGConfig(BaseModel):
 
 class VoiceConfig(BaseModel):
     """Voice optimization configuration"""
+    # ISO 639-1 code of the language people speak to the assistant, or "auto".
+    # Naming it is faster and far more reliable on short or accented phrases.
+    language: str = os.getenv("STT_LANGUAGE", "en").strip().lower()
     max_words_per_sentence: int = int(os.getenv("MAX_WORDS_PER_SENTENCE", "15"))
     target_grade_level: int = int(os.getenv("TARGET_GRADE_LEVEL", "8"))
 
@@ -68,8 +88,7 @@ class ConversationConfig(BaseModel):
 
 def _parse_origins(raw: str) -> list[str]:
     """Parse a comma-separated CORS origin list"""
-    origins = [o.strip() for o in raw.split(",") if o.strip()]
-    return origins or ["*"]
+    return _csv(raw) or ["*"]
 
 
 class ServerConfig(BaseModel):
